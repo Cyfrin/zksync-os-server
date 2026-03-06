@@ -77,10 +77,19 @@ pub async fn execute_block<R: ReadStateHistory + WriteState>(
                 },
                 if deadline.is_some()
             => {
-                tracing::debug!(block_number = ctx.block_number,
-                               txs = executed_txs.len(),
-                               "deadline reached → sealing");
-                break SealReason::Timeout;                                     // leave the loop ⇒ seal
+                if executed_txs.is_empty() {
+                    // No transactions were successfully executed. Instead of sealing an
+                    // empty block (which causes empty-block spam when a bad tx sits in
+                    // the mempool), reset the deadline and keep waiting for a valid tx.
+                    tracing::debug!(block_number = ctx.block_number,
+                                   "deadline reached with no executed txs → resetting deadline");
+                    deadline = deadline_dur.map(|dur| Box::pin(tokio::time::sleep(dur)));
+                } else {
+                    tracing::debug!(block_number = ctx.block_number,
+                                   txs = executed_txs.len(),
+                                   "deadline reached → sealing");
+                    break SealReason::Timeout;                                     // leave the loop ⇒ seal
+                }
             }
 
             /* -------- stream branch ------------------------------- */

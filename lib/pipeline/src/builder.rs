@@ -29,15 +29,28 @@ impl Pipeline<()> {
         }
     }
 
-    /// Spawn all pipeline component tasks into a JoinSet
+    /// Spawn all pipeline component tasks into a JoinSet.
+    ///
+    /// If any component exits (whether cleanly or with an error), the process
+    /// terminates so the orchestrator (systemd, k8s, etc.) can restart it.
+    /// Without this, a single component crash silently cascades through closed
+    /// channels, killing the entire pipeline while the process stays alive as
+    /// a zombie (RPC still responds, metrics still serve, but nothing processes).
     pub fn spawn(self, tasks: &mut tokio::task::JoinSet<()>) {
         // Spawn all component tasks into JoinSet (these run indefinitely)
         for (name, task_fn) in self.tasks {
             tasks.spawn(async move {
                 match task_fn.await {
-                    Ok(_) => tracing::warn!("{name} component unexpectedly exited"),
-                    Err(err) => tracing::error!(?err, "{name} component failed"),
+                    Ok(_) => {
+                        tracing::error!(
+                            "{name} component unexpectedly exited — terminating process"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!(?err, "{name} component failed — terminating process");
+                    }
                 }
+                std::process::exit(1);
             });
         }
         // Drop the receiver - for terminal pipelines we don't need it

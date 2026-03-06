@@ -113,6 +113,166 @@ async fn sensitive_to_balance_changes() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A low-fee EIP-1559 transaction must not cause a flood of empty blocks or
+/// eventually stall the chain.
+///
+/// Reproduces the issue observed on the battlechain testnet where submitting a
+/// single low-fee tx (maxFeePerGas=7, value=0.001 ETH via cast mktx) caused
+/// ~50 empty blocks followed by a complete chain halt.
+///
+/// The two failure modes this test catches:
+/// 1. Empty block spam: the poison tx is re-tried every block cycle, fails,
+///    and the block is sealed empty — repeating indefinitely. The fix resets
+///    the block deadline when no transactions were executed, preventing the
+///    flood of empty blocks.
+/// 2. Chain stall: after enough empty blocks, the chain stops producing blocks
+///    entirely and legitimate transactions from other senders never get mined.
+#[test_log::test(tokio::test)]
+async fn low_fee_tx_does_not_cause_empty_blocks_or_stall() -> anyhow::Result<()> {
+    let known_base_fee: u128 = 100_000_000; // 100M wei = 0.1 gwei
+    let fee_config = FeeConfig {
+        native_price_usd: 3e-9,
+        base_fee_override: Some(U128::from(known_base_fee)),
+        native_per_gas: 100,
+        pubdata_price_override: Some(U128::from(1_000_000u64)),
+        native_price_override: Some(U128::from(1_000_000u64)),
+        pubdata_price_cap: None,
+    };
+    // Use a very fast block time to maximize empty block production rate.
+    // At 50ms per block, 60 seconds of spam = up to ~1200 empty blocks.
+    // This stresses the downstream pipeline (TreeManager → ProverInputGenerator →
+    // Batcher → ...) with rapid empty blocks, which can cause backpressure via
+    // the OUTPUT_BUFFER_SIZE limits and eventually stall the sequencer.
+    let block_time = Duration::from_millis(50);
+    let mut tester = Tester::builder()
+        .fee_config(fee_config)
+        .block_time(block_time)
+        .build()
+        .await?;
+
+    let alice = tester.l2_wallet.default_signer().address();
+    let chain_id = tester.l2_provider.get_chain_id().await?;
+
+    // Step 1: Confirm baseline — chain is working and fund Bob before the poison tx
+    let bob_signer = PrivateKeySigner::random();
+    let bob = bob_signer.address();
+    tester.l2_provider.wallet_mut().register_signer(bob_signer);
+
+    tester
+        .l2_provider
+        .send_transaction(
+            TransactionRequest::default()
+                .with_from(alice)
+                .with_to(bob)
+                .with_value(U256::from(10u64.pow(18))), // 1 ETH
+        )
+        .await?
+        .expect_successful_receipt()
+        .await?;
+
+    // Record the block number before the poison tx
+    let block_before = tester.l2_provider.get_block_number().await?;
+
+    // Step 2: Submit a low-fee EIP-1559 tx from Alice — mimics the cast command:
+    //   cast mktx --gas-limit 21000 --gas-price 7 --priority-gas-price 0 --value 0.001ether <to>
+    let nonce = tester.l2_provider.get_transaction_count(alice).await?;
+    let poison_tx = TransactionRequest::default()
+        .with_to(Address::random())
+        .with_value(U256::from(10u64.pow(15))) // 0.001 ETH (same as cast --value 0.001ether)
+        .with_nonce(nonce)
+        .with_gas_limit(21_000)
+        .with_max_fee_per_gas(7) // Far below base fee of 100M
+        .with_max_priority_fee_per_gas(0)
+        .with_chain_id(chain_id);
+    let poison_envelope = poison_tx.build(&tester.l2_wallet).await?;
+    let poison_encoded = poison_envelope.encoded_2718();
+    let _ = tester
+        .l2_provider
+        .send_raw_transaction(&poison_encoded)
+        .await?;
+
+    // Step 3: Wait and verify no empty block flood occurs.
+    // Before the fix, this would produce hundreds of empty blocks (one per
+    // deadline tick). After the fix, the deadline resets when no txs are
+    // executed, so block count should barely increase.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let block_after_wait = tester.l2_provider.get_block_number().await?;
+    let blocks_produced = block_after_wait - block_before;
+    tracing::info!(
+        blocks_produced,
+        block_before,
+        block_after_wait,
+        "Block count after 10s with poison tx in mempool"
+    );
+
+    // Step 4: Send legitimate transactions from Bob (independent sender).
+    // Verifies the chain is not stalled and can still process transactions.
+    let mut failures = Vec::new();
+    for i in 0..5 {
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            tester
+                .l2_provider
+                .send_transaction(
+                    TransactionRequest::default()
+                        .with_from(bob)
+                        .with_to(Address::random())
+                        .with_value(U256::from(1)),
+                )
+                .await?
+                .expect_successful_receipt()
+                .await
+        })
+        .await;
+
+        match result {
+            Ok(Ok(_receipt)) => {
+                tracing::info!(tx_index = i, "Follow-up tx from Bob succeeded");
+            }
+            Ok(Err(e)) => {
+                failures.push(format!("tx {i}: send error: {e:#}"));
+            }
+            Err(_elapsed) => {
+                failures.push(format!("tx {i}: timed out after 30s (chain stalled)"));
+            }
+        }
+    }
+
+    let block_final = tester.l2_provider.get_block_number().await?;
+    let total_blocks = block_final - block_before;
+
+    // Collect all issues and fail with a comprehensive message
+    let mut issues = Vec::new();
+
+    // With the fix, the block executor resets its deadline when no txs are
+    // executed, so blocks should only advance when Bob's txs are mined.
+    // Allow some headroom: 5 Bob txs + a handful of blocks for timing slack.
+    if blocks_produced > 5 {
+        issues.push(format!(
+            "EMPTY BLOCK SPAM: Chain produced {blocks_produced} blocks in 10s \
+             with only the poison tx in mempool (expected <= 5). \
+             Total blocks including Bob's txs: {total_blocks}"
+        ));
+    }
+
+    if !failures.is_empty() {
+        issues.push(format!(
+            "CHAIN STALL: {}/{} follow-up transactions from Bob failed after poison tx:\n  {}",
+            failures.len(),
+            5,
+            failures.join("\n  ")
+        ));
+    }
+
+    assert!(
+        issues.is_empty(),
+        "Low-fee poison tx (maxFeePerGas=7, baseFee={known_base_fee}) caused problems:\n\n{}",
+        issues.join("\n\n")
+    );
+
+    Ok(())
+}
+
 /// A transaction with maxFeePerGas below the chain's base fee must not stall
 /// block production for other senders.
 #[test_log::test(tokio::test)]
