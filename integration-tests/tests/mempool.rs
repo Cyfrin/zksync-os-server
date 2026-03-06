@@ -113,20 +113,18 @@ async fn sensitive_to_balance_changes() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A low-fee EIP-1559 transaction must not cause a flood of empty blocks or
-/// eventually stall the chain.
+/// Verifies that a low-fee EIP-1559 transaction does not cause a flood of
+/// empty blocks or stall the chain.
 ///
-/// Reproduces the issue observed on the battlechain testnet where submitting a
-/// single low-fee tx (maxFeePerGas=7, value=0.001 ETH via cast mktx) caused
-/// ~50 empty blocks followed by a complete chain halt.
+/// A tx with maxFeePerGas far below the current base fee is submitted. The
+/// block executor must not repeatedly seal empty blocks while the under-priced
+/// tx sits in the mempool.
 ///
-/// The two failure modes this test catches:
-/// 1. Empty block spam: the poison tx is re-tried every block cycle, fails,
-///    and the block is sealed empty — repeating indefinitely. The fix resets
-///    the block deadline when no transactions were executed, preventing the
-///    flood of empty blocks.
-/// 2. Chain stall: after enough empty blocks, the chain stops producing blocks
-///    entirely and legitimate transactions from other senders never get mined.
+/// Two properties are checked:
+/// 1. No empty block spam: the block deadline resets when no transactions were
+///    successfully executed, so blocks are only produced when there is real work.
+/// 2. No chain stall: legitimate transactions from other senders continue to
+///    be mined while the under-priced tx remains pending.
 #[test_log::test(tokio::test)]
 async fn low_fee_tx_does_not_cause_empty_blocks_or_stall() -> anyhow::Result<()> {
     let known_base_fee: u128 = 100_000_000; // 100M wei = 0.1 gwei
@@ -138,11 +136,8 @@ async fn low_fee_tx_does_not_cause_empty_blocks_or_stall() -> anyhow::Result<()>
         native_price_override: Some(U128::from(1_000_000u64)),
         pubdata_price_cap: None,
     };
-    // Use a very fast block time to maximize empty block production rate.
-    // At 50ms per block, 60 seconds of spam = up to ~1200 empty blocks.
-    // This stresses the downstream pipeline (TreeManager → ProverInputGenerator →
-    // Batcher → ...) with rapid empty blocks, which can cause backpressure via
-    // the OUTPUT_BUFFER_SIZE limits and eventually stall the sequencer.
+    // Use a very fast block time so the test completes quickly while still
+    // giving the sequencer many opportunities to (incorrectly) seal empty blocks.
     let block_time = Duration::from_millis(50);
     let mut tester = Tester::builder()
         .fee_config(fee_config)
@@ -153,7 +148,7 @@ async fn low_fee_tx_does_not_cause_empty_blocks_or_stall() -> anyhow::Result<()>
     let alice = tester.l2_wallet.default_signer().address();
     let chain_id = tester.l2_provider.get_chain_id().await?;
 
-    // Step 1: Confirm baseline — chain is working and fund Bob before the poison tx
+    // Step 1: Confirm baseline — chain is working. Fund Bob for later transactions.
     let bob_signer = PrivateKeySigner::random();
     let bob = bob_signer.address();
     tester.l2_provider.wallet_mut().register_signer(bob_signer);
@@ -170,15 +165,14 @@ async fn low_fee_tx_does_not_cause_empty_blocks_or_stall() -> anyhow::Result<()>
         .expect_successful_receipt()
         .await?;
 
-    // Record the block number before the poison tx
+    // Record the block number before submitting the under-priced tx
     let block_before = tester.l2_provider.get_block_number().await?;
 
-    // Step 2: Submit a low-fee EIP-1559 tx from Alice — mimics the cast command:
-    //   cast mktx --gas-limit 21000 --gas-price 7 --priority-gas-price 0 --value 0.001ether <to>
+    // Step 2: Submit a low-fee EIP-1559 tx from Alice (maxFeePerGas far below base fee)
     let nonce = tester.l2_provider.get_transaction_count(alice).await?;
     let poison_tx = TransactionRequest::default()
         .with_to(Address::random())
-        .with_value(U256::from(10u64.pow(15))) // 0.001 ETH (same as cast --value 0.001ether)
+        .with_value(U256::from(10u64.pow(15))) // 0.001 ETH
         .with_nonce(nonce)
         .with_gas_limit(21_000)
         .with_max_fee_per_gas(7) // Far below base fee of 100M
@@ -192,9 +186,8 @@ async fn low_fee_tx_does_not_cause_empty_blocks_or_stall() -> anyhow::Result<()>
         .await?;
 
     // Step 3: Wait and verify no empty block flood occurs.
-    // Before the fix, this would produce hundreds of empty blocks (one per
-    // deadline tick). After the fix, the deadline resets when no txs are
-    // executed, so block count should barely increase.
+    // The deadline resets when no txs are executed, so block count should
+    // barely increase while only the under-priced tx is in the mempool.
     tokio::time::sleep(Duration::from_secs(10)).await;
 
     let block_after_wait = tester.l2_provider.get_block_number().await?;
@@ -244,9 +237,8 @@ async fn low_fee_tx_does_not_cause_empty_blocks_or_stall() -> anyhow::Result<()>
     // Collect all issues and fail with a comprehensive message
     let mut issues = Vec::new();
 
-    // With the fix, the block executor resets its deadline when no txs are
-    // executed, so blocks should only advance when Bob's txs are mined.
-    // Allow some headroom: 5 Bob txs + a handful of blocks for timing slack.
+    // Blocks should only advance when Bob's txs are mined, since the deadline
+    // resets while no txs are executed. Allow some headroom for timing slack.
     if blocks_produced > 5 {
         issues.push(format!(
             "EMPTY BLOCK SPAM: Chain produced {blocks_produced} blocks in 10s \
