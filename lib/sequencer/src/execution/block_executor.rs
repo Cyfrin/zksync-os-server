@@ -63,6 +63,17 @@ pub async fn execute_block<R: ReadStateHistory + WriteState>(
     };
     let mut deadline: Option<Pin<Box<Sleep>>> = None; // will arm after 1st tx attempt
     let mut interop_roots_count = 0;
+    // How many consecutive times the deadline has fired with zero executed txs.
+    // When this reaches STALE_DEADLINE_LIMIT we seal an empty block to force a
+    // fresh BestTransactions iterator. Without this, a single below-basefee tx
+    // from the only active sender poisons the iterator permanently — the sender's
+    // queue is marked invalid on the first skip and is never re-evaluated until a
+    // new block is produced.  A fresh iterator unblocks valid replacement txs from
+    // the same sender, preventing a single-sender deadlock.
+    let mut stale_deadline_count: u32 = 0;
+    // ~5 s at the default 250 ms block time; long enough for another sender to
+    // break the deadlock naturally, short enough not to frustrate a lone user.
+    const STALE_DEADLINE_LIMIT: u32 = 20;
 
     /* ---------- main loop ------------------------------------------ */
     // seal_reason must only be used for observability - handling must remain generic
@@ -77,17 +88,31 @@ pub async fn execute_block<R: ReadStateHistory + WriteState>(
                 },
                 if deadline.is_some()
             => {
-                if executed_txs.is_empty() {
-                    // No transactions were successfully executed. Instead of sealing an
-                    // empty block (which causes empty-block spam when a bad tx sits in
-                    // the mempool), reset the deadline and keep waiting for a valid tx.
-                    tracing::debug!(block_number = ctx.block_number,
+                if executed_txs.is_empty() && stale_deadline_count < STALE_DEADLINE_LIMIT {
+                    // No transactions were successfully executed. Reset the deadline and
+                    // keep waiting — this avoids empty-block spam when a bad tx sits in
+                    // the mempool.  We track how many times we've done this so we can
+                    // break out if no other sender rescues us (see STALE_DEADLINE_LIMIT).
+                    stale_deadline_count += 1;
+                    tracing::trace!(block_number = ctx.block_number,
+                                   stale_deadline_count,
+                                   STALE_DEADLINE_LIMIT,
                                    "deadline reached with no executed txs → resetting deadline");
                     deadline = deadline_dur.map(|dur| Box::pin(tokio::time::sleep(dur)));
                 } else {
-                    tracing::debug!(block_number = ctx.block_number,
-                                   txs = executed_txs.len(),
-                                   "deadline reached → sealing");
+                    if executed_txs.is_empty() {
+                        // Stale deadline limit reached. Seal an empty block so the next
+                        // Produce command gets a fresh BestTransactions iterator, which
+                        // clears the poisoned-sender state and unblocks valid txs from
+                        // the same account.
+                        tracing::debug!(block_number = ctx.block_number,
+                                       stale_deadline_count,
+                                       "stale deadline limit reached → sealing empty block to refresh iterator");
+                    } else {
+                        tracing::debug!(block_number = ctx.block_number,
+                                       txs = executed_txs.len(),
+                                       "deadline reached → sealing");
+                    }
                     break SealReason::Timeout;                                     // leave the loop ⇒ seal
                 }
             }
