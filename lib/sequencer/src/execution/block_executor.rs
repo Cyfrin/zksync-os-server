@@ -61,7 +61,7 @@ pub async fn execute_block<R: ReadStateHistory + WriteState>(
         SealPolicy::Decide(d, _) => Some(d),
         SealPolicy::UntilExhausted { .. } => None,
     };
-    let mut deadline: Option<Pin<Box<Sleep>>> = None; // will arm after 1st tx attempt
+    let mut deadline: Option<Pin<Box<Sleep>>> = None;
     let mut interop_roots_count = 0;
 
     /* ---------- main loop ------------------------------------------ */
@@ -78,17 +78,12 @@ pub async fn execute_block<R: ReadStateHistory + WriteState>(
                 if deadline.is_some()
             => {
                 if executed_txs.is_empty() {
-                    // No transactions were successfully executed. Instead of sealing an
-                    // empty block (which causes empty-block spam when a bad tx sits in
-                    // the mempool), reset the deadline and keep waiting for a valid tx.
-                    tracing::debug!(block_number = ctx.block_number,
-                                   "deadline reached with no executed txs → resetting deadline");
+                    // No txs executed — refresh the iterator and retry rather
+                    // than sealing an empty block.
+                    command.tx_source.refresh_l2_iterator();
                     deadline = deadline_dur.map(|dur| Box::pin(tokio::time::sleep(dur)));
                 } else {
-                    tracing::debug!(block_number = ctx.block_number,
-                                   txs = executed_txs.len(),
-                                   "deadline reached → sealing");
-                    break SealReason::Timeout;                                     // leave the loop ⇒ seal
+                    break SealReason::Timeout;
                 }
             }
 
@@ -121,14 +116,7 @@ pub async fn execute_block<R: ReadStateHistory + WriteState>(
 
                 all_processed_txs.push(tx.clone());
 
-                // Arm the deadline on the first tx attempt (success or failure).
-                // This prevents indefinite hangs when all L2 txs fail validation
-                // (e.g. BaseFeeGreaterThanMaxFee) and no L1 txs arrive to break
-                // the deadlock. Without this, the block executor would wait forever
-                // because the deadline only armed on success, and the sender is
-                // marked invalid in the BestTransactions iterator after a failure.
-                // Note that this behavior may result in an empty block being mined,
-                // which is supported server behavour.
+                // Arm the deadline on the first tx attempt (not just success).
                 if deadline.is_none() && let Some(dur) = deadline_dur {
                     deadline = Some(Box::pin(tokio::time::sleep(dur)));
                 }
