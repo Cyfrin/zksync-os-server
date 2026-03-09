@@ -43,11 +43,17 @@ pub trait L2Subpool:
         )
     }
 
-    fn best_transactions_stream(&self) -> L2TransactionsStream {
+    fn best_transactions_stream(&self) -> L2TransactionsStream
+    where
+        Self: Clone + 'static,
+    {
+        let pool = self.clone();
+        let iterator_factory: IteratorFactory = Arc::new(move || pool.best_transactions());
         L2TransactionsStream {
             inner: Arc::new(Mutex::new(Inner {
                 last_polled_tx: None,
                 txs: self.best_transactions(),
+                iterator_factory: iterator_factory.clone(),
             })),
             pending_txs_listener: self
                 .pending_transactions_listener_for(TransactionListenerKind::All),
@@ -60,6 +66,9 @@ impl<State: ReadStateHistory + Clone, Repository: ReadRepository + Clone> L2Subp
 {
 }
 
+type BestTxIter = Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<L2PooledTransaction>>>>;
+type IteratorFactory = Arc<dyn Fn() -> BestTxIter + Send + Sync>;
+
 pub struct L2TransactionsStream {
     inner: Arc<Mutex<Inner>>,
     pending_txs_listener: mpsc::Receiver<TxHash>,
@@ -71,7 +80,9 @@ pub(crate) struct L2TransactionsStreamMarker {
 
 struct Inner {
     last_polled_tx: Option<Arc<ValidPoolTransaction<L2PooledTransaction>>>,
-    txs: Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<L2PooledTransaction>>>>,
+    txs: BestTxIter,
+    /// Factory to create a fresh BestTransactions iterator from the pool.
+    iterator_factory: IteratorFactory,
 }
 
 impl Stream for L2TransactionsStream {
@@ -119,6 +130,15 @@ impl L2TransactionsStreamMarker {
             &tx,
             InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported),
         );
+    }
+
+    /// Replace the BestTransactions iterator with a fresh one from the pool.
+    /// This clears any sender-skip state accumulated by `mark_invalid`.
+    pub(crate) fn refresh_iterator(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_polled_tx = None;
+        inner.txs = (inner.iterator_factory)();
+        tracing::debug!("L2 BestTransactions iterator refreshed");
     }
 }
 

@@ -273,4 +273,12 @@ impl<'a> MarkingTxStream<'a> {
         };
         marker.mark_last_tx_as_invalid()
     }
+
+    /// Replace the L2 BestTransactions iterator with a fresh one from the pool.
+    /// This clears any sender-skip state accumulated by `mark_invalid`.
+    pub fn refresh_l2_iterator(&self) {
+        if let Some(marker) = self.marker.as_ref() {
+            marker.refresh_iterator()
+        }
+    }
 }
